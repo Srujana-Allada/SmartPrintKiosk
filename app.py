@@ -1,7 +1,10 @@
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify
 from werkzeug.utils import secure_filename
 from pypdf import PdfReader
+from contextlib import closing
+from threading import Lock
 import secrets
+import sqlite3
 import os
 
 app = Flask(__name__)
@@ -9,6 +12,13 @@ app = Flask(__name__)
 UPLOAD_FOLDER = "uploads"     # folder where uploaded files are saved temporarily
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 ALLOWED_EXTENSIONS = {"pdf", "jpg", "jpeg", "png"}
+DATABASE_PATH = os.environ.get(
+    "DATABASE_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "database", "print_jobs.sqlite3"),
+)
+MAX_PASSCODE_ATTEMPTS = 5
+_database_init_lock = Lock()
+_initialized_database_path = None
 
 # Session configuration:
 # Flask uses a `SECRET_KEY` to sign session cookies so the server can
@@ -16,6 +26,131 @@ ALLOWED_EXTENSIONS = {"pdf", "jpg", "jpeg", "png"}
 # In production, set the `SECRET_KEY` via an environment variable and keep
 # it secret. Here we fall back to a simple development key when not set.
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key")
+
+
+def init_database():
+    """Create the print-job table if it does not already exist."""
+    database_directory = os.path.dirname(DATABASE_PATH)
+    if database_directory:
+        os.makedirs(database_directory, exist_ok=True)
+
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS print_jobs (
+                job_id TEXT PRIMARY KEY,
+                passcode TEXT NOT NULL UNIQUE,
+                filename TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                number_of_pages INTEGER NOT NULL,
+                copies INTEGER NOT NULL,
+                print_type TEXT NOT NULL,
+                paper_size TEXT NOT NULL,
+                orientation TEXT NOT NULL,
+                pages_per_sheet TEXT NOT NULL,
+                print_sides TEXT NOT NULL,
+                price_per_page REAL,
+                total_price REAL NOT NULL,
+                payment_status TEXT NOT NULL,
+                passcode_verified INTEGER NOT NULL DEFAULT 0,
+                print_status TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+
+def get_print_job(job_id):
+    """Retrieve one print job by its unique ID."""
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            "SELECT * FROM print_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def restore_passcode_from_paid_job():
+    """Restore session payment details only from its matching paid job."""
+    job_id = session.get("job_id")
+    if not isinstance(job_id, str) or not job_id.strip():
+        return None
+
+    job = get_print_job(job_id)
+    if not job or job["payment_status"] != "paid" or not job["passcode"]:
+        return None
+
+    session["passcode"] = job["passcode"]
+    session["payment_status"] = "paid"
+    return job["passcode"]
+
+
+@app.before_request
+def ensure_database_initialized():
+    global _initialized_database_path
+    if _initialized_database_path == DATABASE_PATH:
+        return
+
+    with _database_init_lock:
+        if _initialized_database_path != DATABASE_PATH:
+            init_database()
+            _initialized_database_path = DATABASE_PATH
+
+
+def create_print_job(
+    filename,
+    number_of_pages,
+    copies,
+    print_type,
+    paper_size,
+    orientation,
+    pages_per_sheet,
+    print_sides,
+    price_per_page,
+    total_price,
+):
+    """Insert a paid job, retrying only when its passcode already exists."""
+    for _ in range(MAX_PASSCODE_ATTEMPTS):
+        passcode = str(secrets.randbelow(900000) + 100000)
+        job_id = secrets.token_hex(16)
+
+        with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO print_jobs (
+                    job_id, passcode, filename, file_path, number_of_pages,
+                    copies, print_type, paper_size, orientation, pages_per_sheet,
+                    print_sides, price_per_page, total_price, payment_status,
+                    passcode_verified, print_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(passcode) DO NOTHING
+                """,
+                (
+                    job_id,
+                    passcode,
+                    filename,
+                    os.path.join(UPLOAD_FOLDER, filename),
+                    number_of_pages,
+                    copies,
+                    print_type,
+                    paper_size,
+                    orientation,
+                    pages_per_sheet,
+                    print_sides,
+                    price_per_page,
+                    total_price,
+                    "paid",
+                    0,
+                    "waiting",
+                ),
+            )
+            inserted = cursor.rowcount == 1
+
+        if inserted:
+            return job_id, passcode
+
+    return None
 
 
 def allowed_file(filename):
@@ -202,17 +337,35 @@ def payment():
                 "summary and confirm your print settings."
             )
         else:
-            # Payment is simulated in this prototype. No real payment
-            # gateway is integrated yet.
-            session["payment_status"] = "paid"
+            for key in ("payment_status", "job_id", "passcode", "passcode_verified"):
+                session.pop(key, None)
 
-            # Generate a secure 6-digit numeric passcode for kiosk release.
-            # We avoid values with leading zeros so the code remains valid
-            # even when the browser coerces numeric input values.
-            passcode = str(secrets.randbelow(900000) + 100000)
-            session["passcode"] = passcode
-
-            return redirect(url_for("passcode"))
+            try:
+                created_job = create_print_job(
+                    uploaded_filename,
+                    number_of_pages,
+                    copies,
+                    print_type,
+                    paper_size,
+                    orientation,
+                    pages_per_sheet,
+                    print_sides,
+                    session.get("price_per_page"),
+                    total_price,
+                )
+            except sqlite3.Error:
+                app.logger.exception("Could not save print job")
+                error = "We could not save your print job. Please try again."
+            else:
+                if created_job is None:
+                    error = "We could not generate a unique passcode. Please try again."
+                else:
+                    job_id, passcode = created_job
+                    # Payment is simulated; mark it paid only after persistence succeeds.
+                    session["payment_status"] = "paid"
+                    session["job_id"] = job_id
+                    session["passcode"] = passcode
+                    return redirect(url_for("passcode"))
 
     # GET: render payment page using values stored in the session.
     return render_template(
@@ -240,6 +393,10 @@ def passcode():
     kiosk to release the print job.
     """
     generated_passcode = session.get("passcode")
+    if not generated_passcode:
+        generated_passcode = restore_passcode_from_paid_job()
+    if not generated_passcode:
+        return redirect(url_for("verify_passcode"))
     return render_template("passcode.html", passcode=generated_passcode)
 
 
@@ -263,13 +420,16 @@ def verify_passcode():
     # Check that a passcode was generated and payment was confirmed.
     stored_passcode = session.get("passcode")
     payment_status = session.get("payment_status")
+    if not stored_passcode:
+        stored_passcode = restore_passcode_from_paid_job()
+        payment_status = session.get("payment_status")
 
     # If there is no passcode or payment isn't marked paid, we should
     # not allow verification. Show an informative message instead.
     if not stored_passcode or payment_status != "paid":
         info = None
         if not stored_passcode:
-            info = "No passcode found. Please complete payment first."
+            info = "No passcode found. Please start a new order and complete payment first."
         else:
             info = "Payment not confirmed. Passcode verification is not allowed."
 
@@ -281,12 +441,33 @@ def verify_passcode():
             show_form=False,
         )
 
-    # At this point we have a stored passcode and payment is 'paid'.
+    job_id = session.get("job_id")
+    if not isinstance(job_id, str) or not job_id.strip():
+        session.pop("passcode_verified", None)
+        return render_template(
+            "verify_passcode.html",
+            info="No valid print job was found. Please complete payment again.",
+            show_form=False,
+        )
+
+    job = get_print_job(job_id)
+    if (
+        not job
+        or job["passcode"] != stored_passcode
+        or job["payment_status"] != "paid"
+    ):
+        session.pop("passcode_verified", None)
+        return render_template(
+            "verify_passcode.html",
+            info="This print job could not be verified. Please complete payment again.",
+            show_form=False,
+        )
 
     # If the passcode was already verified in this session, there is no
     # need to show the form again — redirect the user to the print page.
-    if session.get("passcode_verified"):
+    if session.get("passcode_verified") and job["passcode_verified"]:
         return redirect(url_for("print_page"))
+    session.pop("passcode_verified", None)
 
     error = None
 
@@ -302,14 +483,22 @@ def verify_passcode():
             # Compare the entered passcode to the one stored in session.
             # Use string equality because both values are stored as strings.
             if entered == stored_passcode:
-                # Mark the passcode as verified in the session. This is a
-                # simple flag other parts of the app can check later.
-                session["passcode_verified"] = True
+                with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+                    cursor = connection.execute(
+                        """
+                        UPDATE print_jobs
+                        SET passcode_verified = 1, print_status = 'ready'
+                        WHERE job_id = ? AND passcode = ? AND payment_status = 'paid'
+                        """,
+                        (job_id, stored_passcode),
+                    )
 
-                # Do not start any printer or delete files here — per
-                # requirements we only set the flag and redirect the user
-                # to the `/print` page where they can confirm printing.
-                return redirect(url_for("print_page"))
+                if cursor.rowcount == 1:
+                    session["passcode_verified"] = True
+
+                    # Printing remains a separate confirmation step.
+                    return redirect(url_for("print_page"))
+                error = "This print job could not be verified. Please try again."
             else:
                 # Incorrect passcode: stay on this page and show the form
                 # again with an error message so the user can retry.
@@ -354,22 +543,26 @@ def print_job_api():
     if not session.get("passcode_verified"):
         return jsonify({"error": "Passcode has not been verified."}), 403
 
+    job = get_print_job(session.get("job_id"))
+    if not job:
+        return jsonify({"error": "No uploaded file/job exists."}), 404
+
     print_job = {
-        "filename": uploaded_filename,
-        "file_path": os.path.join("uploads", uploaded_filename),
-        "number_of_pages": session.get("number_of_pages"),
-        "copies": session.get("copies"),
-        "total_printable_pages": (session.get("number_of_pages") or 1) * (session.get("copies") or 1),
-        "print_type": session.get("print_type"),
-        "paper_size": session.get("paper_size"),
-        "orientation": session.get("orientation", "portrait"),
-        "pages_per_sheet": session.get("pages_per_sheet", "1"),
-        "print_sides": session.get("print_sides", "single"),
-        "price_per_page": session.get("price_per_page"),
-        "total_price": session.get("total_price"),
-        "payment_status": session.get("payment_status"),
-        "passcode_verified": bool(session.get("passcode_verified")),
-        "print_status": "ready",
+        "filename": job["filename"],
+        "file_path": job["file_path"],
+        "number_of_pages": job["number_of_pages"],
+        "copies": job["copies"],
+        "total_printable_pages": job["number_of_pages"] * job["copies"],
+        "print_type": job["print_type"],
+        "paper_size": job["paper_size"],
+        "orientation": job["orientation"],
+        "pages_per_sheet": job["pages_per_sheet"],
+        "print_sides": job["print_sides"],
+        "price_per_page": job["price_per_page"],
+        "total_price": job["total_price"],
+        "payment_status": job["payment_status"],
+        "passcode_verified": bool(job["passcode_verified"]),
+        "print_status": job["print_status"],
     }
 
     return jsonify(print_job), 200
@@ -463,9 +656,9 @@ def print_page():
         # Clear the user's session so the kiosk resets for the next
         # customer. session.clear() removes all stored session keys.
         session.clear()
+        session["_show_print_complete_once"] = True
 
-        # Show the print completion page describing what happened.
-        return render_template("print_complete.html")
+        return redirect(url_for("print_complete"))
 
     # GET: render the page showing print job details and the test
     # "Print Document" button. Pass `error=None` when nothing is wrong.
@@ -477,6 +670,13 @@ def print_page():
         paper_size=paper_size,
         error=None,
     )
+
+
+@app.route("/print-complete")
+def print_complete():
+    if not session.pop("_show_print_complete_once", False):
+        return redirect(url_for("home"))
+    return render_template("print_complete.html")
 
 
 if __name__ == "__main__":
